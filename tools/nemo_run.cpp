@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
         if (a == "--model") model = next();
         else if (a == "--prompt") prompt = next();
         else if (a == "--n") n_gen = std::stoi(next());
+        else if (a == "--full-vram") opt.full_vram = true;
         else if (a == "--ctx") opt.ctx = std::stoi(next());
         else if (a == "--cache-gb") opt.cache_gb = std::stod(next());
         else if (a == "--effort") effort = next();

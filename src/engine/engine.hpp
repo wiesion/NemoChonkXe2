@@ -57,6 +57,7 @@ struct EngineOptions {
     double kv_gb = 0;           // sessions > 1: KV pool budget over all GPUs (GB); 0 = sessions x ctx (single: ctx)
     double mtp_cache_frac = 0.25; // below full coverage: share of the MTP layer's 512 experts kept in VRAM (drafts skip the rest)
     bool static_cache = false;  // no dynamic expert-cache swaps (reproducible numerics below 100% coverage)
+    bool full_vram = false;     // every routed expert in VRAM, no pinned host copy; throws if they don't fit
     int sessions = 1;           // concurrent sessions (GDP state slots, KV page tables); > 1 needs W8 + batched prefill, no MTP
 };
 

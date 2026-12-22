@@ -16,8 +16,9 @@ card holds it, so the default is **hybrid offload on any GPU count**:
   workspaces.
 - **The KV pool is reserved before the expert cache** (default: 1/8 of all VRAM, `--kv-gb`), so long
   context is never squeezed out by experts. Whatever VRAM remains becomes the **expert cache**.
-- `--full-vram` (opt-in) tries to place every expert in VRAM across the GPUs and aborts with a
-  budget report if that doesn't fit.
+- `--full-vram` (opt-in) places every expert (trunk + MTP) in VRAM across the GPUs and aborts with a
+  budget report if that doesn't fit. Experts are streamed from disk into VRAM through one small
+  pinned staging buffer per reader thread, so there is no host copy, not even while loading.
 
 ### Uncached experts
 

@@ -269,6 +269,10 @@ std::vector<uint16_t> Engine::concat_rows(const std::vector<std::string>& names,
 Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model_dir, const EngineOptions& opt)
     : dir_(model_dir), opt_(opt) {
     if (queues.empty()) throw std::runtime_error("Engine: no queues");
+    if (opt_.full_vram) {
+        if (opt_.alias_cache) throw std::runtime_error("--full-vram and --alias-cache are exclusive");
+        opt_.mtp_cache_frac = 1.0;  // the MTP layer's experts are resident too
+    }
     if (opt_.tp) {
         if (opt_.mtp > 0) throw std::runtime_error("--tp does not support MTP yet");
         if (opt_.vision) throw std::runtime_error("--tp does not support image input yet");
@@ -302,10 +306,11 @@ Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model
         for (auto& d : devs_) std::fprintf(stderr, " GPU%d %.2f / %.2f", d->index, plan_fixed_[size_t(d->index)] / 1e9, d->vram / 1e9);
         std::fprintf(stderr, "\n");
     }
-    store_ = std::make_unique<ExpertStore>(devs_[0]->q->get_context(), cat_, ck_, opt_.mtp > 0);
-    const auto ls = store_->load(opt_.load_threads);
-    if (opt_.verbose)
-        std::fprintf(stderr, "[engine] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
+    store_ = std::make_unique<ExpertStore>(devs_[0]->q->get_context(), cat_, ck_, opt_.mtp > 0, !opt_.full_vram);
+    if (!opt_.full_vram) {
+        const auto ls = store_->load(opt_.load_threads);
+        if (opt_.verbose) std::fprintf(stderr, "[engine] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
+    }
     build_expert_tables();
     fork_ = std::getenv("NEMO_FORK") != nullptr;  // measured: no gain (decode is bandwidth-bound)
     if (fork_)
@@ -877,6 +882,29 @@ void Engine::build_expert_tables() {
     const uint64_t slot = store_->slot_bytes();
     uint64_t cached_total = 0, layers_total = 0;
     std::vector<const uint8_t*> table(512);
+    auto cache_budget = [&](Dev& d) {
+        if (opt_.cache_gb >= 0) return opt_.cache_gb * 1e9;
+        double total = double(d.q->get_device().get_info<sycl::info::device::global_mem_size>());
+        if (opt_.vram_gb > 0) total = std::min(total, opt_.vram_gb * 1e9);
+        return total - double(d.vram) - opt_.reserve_gb * 1e9;
+    };
+    std::vector<DirectLoad> direct;  // --full-vram: streamed from disk into the slots below
+    if (opt_.full_vram) {  // check every GPU before loading anything
+        std::string why;
+        for (auto& dp : devs_) {
+            int n = mtp_ && mtp_->dev == dp->index;
+            for (auto& b : blocks_) n += b->moe_ordinal >= 0 && b->dev == dp->index;
+            const double need = double(n) * 512 * double(slot), have = std::max(0.0, cache_budget(*dp));
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "\n  GPU%d: %d MoE layers need %.2f GB, %.2f GB free%s", dp->index, n, need / 1e9, have / 1e9,
+                          n * 512L > long(have / double(slot)) ? "  <-- does not fit" : "");
+            if (n * 512L > long(have / double(slot))) why.insert(0, " ");
+            why += buf;
+        }
+        if (why[0] == ' ')
+            throw std::runtime_error("--full-vram: the routed experts do not fit in VRAM:" + why.substr(why.find('\n')) +
+                                     "\nReduce --kv-gb / --sessions / --ctx, use --no-mtp or --no-vision, or drop --full-vram.");
+    }
     for (auto& dp : devs_) {
         Dev& d = *dp;
         std::vector<Block*> moe_blocks;
@@ -890,15 +918,7 @@ void Engine::build_expert_tables() {
             b->use_counts = d.dev<uint32_t>(512);
             d.q->memset(b->use_counts, 0, 512 * 4).wait();
         }
-        double budget;
-        if (opt_.cache_gb >= 0) {
-            budget = opt_.cache_gb * 1e9;
-        } else {
-            double total = double(d.q->get_device().get_info<sycl::info::device::global_mem_size>());
-            if (opt_.vram_gb > 0) total = std::min(total, opt_.vram_gb * 1e9);
-            budget = total - double(d.vram) - opt_.reserve_gb * 1e9;
-        }
-        const long slots_all = std::max(0L, long(budget / double(slot)));
+        const long slots_all = std::max(0L, long(cache_budget(d) / double(slot)));
         // Profile: does every layer on this GPU have counts? Then place by usage frequency.
         bool use_prof = !opt_.alias_cache;
         std::vector<std::vector<double>> pfreq(size_t(n_layers), std::vector<double>(512, 0.0));
@@ -978,9 +998,10 @@ void Engine::build_expert_tables() {
             b->uncached.clear();
             int vi = 0;
             for (int e = 0; e < 512; ++e) {
-                const uint8_t* host = store_->expert(b->moe_ordinal, e);
+                const uint8_t* host = store_->pinned() ? store_->expert(b->moe_ordinal, e) : nullptr;
                 if (keep[size_t(l)][size_t(e)]) {
-                    d.q->memcpy(vram + size_t(vi) * slot, host, slot);
+                    if (host) d.q->memcpy(vram + size_t(vi) * slot, host, slot);
+                    else direct.push_back({b->moe_ordinal, e, vram + size_t(vi) * slot, d.q});
                     table[size_t(e)] = vram + size_t(vi) * slot;
                     ++vi;
                     ++cached;
@@ -1036,6 +1057,11 @@ void Engine::build_expert_tables() {
                          "[engine] GPU%d: %d MoE layers, expert cache %d/%d slots (%.1f%%; per layer %d..%d, %s), VRAM used %.2f GB%s\n",
                          d.index, n_layers_trunk, cached, n_layers_trunk * 512, 100.0 * cached / std::max(1, n_layers_trunk * 512), min_c, max_c,
                          use_prof ? "by usage profile" : "no profile", d.vram / 1e9, stage ? " (incl. 2 prefill staging slabs)" : "");
+    }
+    if (opt_.full_vram) {
+        const auto ls = store_->load_direct(direct, opt_.load_threads);
+        if (opt_.verbose)
+            std::fprintf(stderr, "[engine] full VRAM: %.2f GB of experts streamed from disk in %.1f s, no host copy\n", ls.bytes / 1e9, ls.seconds);
     }
     cache_coverage_ = layers_total ? double(cached_total) / (512.0 * layers_total) : 0.0;
     dyn_cache_ = cache_coverage_ < 1.0 && !opt_.alias_cache && !opt_.static_cache && !std::getenv("NEMO_NO_DYNCACHE");

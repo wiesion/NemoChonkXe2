@@ -10,7 +10,7 @@
 //
 // nemo_serve --model DIR [--host 127.0.0.1] [--port 8000] [--gpus N (default: all, up to 4)] [--sessions 16]
 //            [--ctx 131072] [--kv-gb (default: 1/8 of all VRAM)] [--vram-gb N] [--mtp D | --no-mtp] [--no-vision] [--served-name NAME]
-//            [--no-prefix-cache] [--prefix-cache-gb 4] [--max-prefills 8] [--prefill-budget N] [--swap-gb 8] [--static-cache] [--threads N]
+//            [--no-prefix-cache] [--prefix-cache-gb 4] [--max-prefills 8] [--prefill-budget N] [--swap-gb 8] [--static-cache] [--full-vram] [--threads N]
 // Prefix cache: finished sessions stay resident (exact state at the end of their history), and a
 // shared tree of KV pages + GDP checkpoints (pinned host memory, --prefix-cache-gb) lets any request
 // fork from a cached prefix: the previous turn of an agent, or the system prompt + tools its
@@ -368,6 +368,7 @@ int main(int argc, char** argv) {
             else if (a == "--threads") threads = std::stoi(next());
             else if (a == "--expert-profile") opt.expert_profile = next();
             else if (a == "--swap-gb") so.swap_gb = std::stod(next());
+            else if (a == "--full-vram") opt.full_vram = true;
             else if (a == "--static-cache") opt.static_cache = true;
             else throw std::runtime_error("unknown option " + a);
         }

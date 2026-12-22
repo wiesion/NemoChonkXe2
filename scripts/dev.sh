@@ -80,6 +80,8 @@ exec docker run --rm "${TTY[@]}" "${PUB[@]}" "${CPUS[@]}" "${USER_ARGS[@]}" \
   -e HOME=/tmp \
   -e ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:*}" \
   -e ZES_ENABLE_SYSMAN=1 \
+  -e NEOReadDebugKeys="${NEOReadDebugKeys:-1}" \
+  -e EnableDeferBacking="${EnableDeferBacking:-0}" \
   -e NEMO_MODEL="$MODEL" \
   "${MOUNTS[@]}" \
   -w /work \

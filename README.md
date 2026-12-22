@@ -34,6 +34,8 @@ Details: [docs/design.md](docs/design.md). Model internals: [docs/architecture.m
 
 - 1–4 Intel Arc Battlemage GPUs (B50 16 GB, B60 24 GB, B65/B70 32 GB). Other GPUs are not supported.
 - **System RAM: 64 GB minimum, 96–128 GB recommended** (47.9 GB of experts are pinned).
+  With `--full-vram` there is no pinned copy, but every expert has to fit in VRAM (e.g. 2× 32 GB with
+  `--no-mtp --kv-gb 7`).
 - An x86-64 CPU. **AVX-512** (e.g. AMD Zen 4/5) is needed for the CPU expert path; without it,
   uncached experts are read by the GPU over PCIe, which is slower at low expert coverage. Host
   memory bandwidth matters at low coverage.
@@ -98,6 +100,7 @@ Useful options:
 | `--prefix-cache-gb G` | 4 | host memory for shared-prefix GDP checkpoints |
 | `--swap-gb G` | 8 | host memory for preempted long sessions |
 | `--static-cache` | | freeze the expert cache (exact seed reproducibility below 100% coverage) |
+| `--full-vram` | | load every expert straight into VRAM, no host RAM copy; stops with a budget report if they don't fit |
 | `--vram-gb G` | | use at most G GB per GPU (simulate a smaller card) |
 | `--split B` | planner | first block on GPU 1 (2 GPUs) |
 
@@ -125,6 +128,11 @@ Tests: `tests/serve/smoke.py`, `bench.py`, `prefix.py` (against a running server
   workaround, `NEMO_ROOT=1 scripts/dev.sh ...` runs the container as root.
 - **Pinned allocation fails:** raise `memlock` on the host (the container uses `--ulimit memlock=-1`)
   and make sure enough RAM is free (see Requirements).
+- **Host RAM fills up beyond the pinned experts (several GPUs):** some compute-runtime / kernel
+  combinations back VRAM allocations with host memory
+  ([compute-runtime #953](https://github.com/intel/compute-runtime/issues/953)). `scripts/dev.sh`
+  sets `NEOReadDebugKeys=1 EnableDeferBacking=0`, which avoids it; set both yourself when running
+  outside the container.
 - **PCIe slower than expected:** `nemo_probe` prints the negotiated link of each card.
 - **Profiling:** `nemo_run --profile` separates GPU time per kernel category; `nemo_run --spills`
   lists kernels that spill registers.

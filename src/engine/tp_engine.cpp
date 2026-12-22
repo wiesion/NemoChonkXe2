@@ -404,6 +404,7 @@ void TpEngine::Impl::build_cache() {
     }
     const uint64_t slot = store->slot_bytes();
     uint64_t cached = 0;
+    std::vector<DirectLoad> direct;  // --full-vram: streamed from disk into the slots below
     std::vector<const uint8_t*> table(512);
     for (int g = 0; g < 2; ++g) {
         TDev& d = dv[g];
@@ -415,6 +416,12 @@ void TpEngine::Impl::build_cache() {
             budget = total - double(d.vram) - opt.reserve_gb * 1e9;
         }
         long slots = std::max(0L, long(budget / double(slot)));
+        if (opt.full_vram && slots < long(nl) * 256) {
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "--full-vram: GPU%d needs %.2f GB for its routed experts, only %.2f GB free (reduce --ctx)", g,
+                          nl * 256.0 * double(slot) / 1e9, std::max(0.0, budget) / 1e9);
+            throw std::runtime_error(buf);
+        }
         // candidates: (frequency, layer, expert) over this GPU's experts, hottest first
         struct C {
             double f;
@@ -442,7 +449,8 @@ void TpEngine::Impl::build_cache() {
                     table[size_t(e)] = nullptr;
                 } else if (keep[size_t(l)][size_t(e)]) {
                     uint8_t* dst = b.cache_vram + size_t(i++) * slot;
-                    d.q->memcpy(dst, store->expert(l, e), slot);
+                    if (store->pinned()) d.q->memcpy(dst, store->expert(l, e), slot);
+                    else direct.push_back({l, e, dst, d.q});
                     table[size_t(e)] = dst;
                     ++cached;
                 } else {
@@ -455,6 +463,11 @@ void TpEngine::Impl::build_cache() {
     }
     dv[0].q->wait();
     dv[1].q->wait();
+    if (opt.full_vram) {
+        const auto ls = store->load_direct(direct, opt.load_threads);
+        if (opt.verbose)
+            std::fprintf(stderr, "[tp] full VRAM: %.2f GB of experts streamed from disk in %.1f s, no host copy\n", ls.bytes / 1e9, ls.seconds);
+    }
     coverage = double(cached) / (double(nl) * 512);
     if (opt.verbose)
         std::fprintf(stderr, "[tp] expert VRAM cache: %.1f%% of trunk experts (GPU0 %.2f GB, GPU1 %.2f GB used)\n", 100 * coverage,
@@ -482,9 +495,11 @@ TpEngine::TpEngine(const std::vector<sycl::queue*>& queues, const std::string& m
         std::fprintf(stderr, "[tp] tensor-parallel dense weights loaded in %.1f s: GPU0 %.2f GB, GPU1 %.2f GB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.dv[0].vram / 1e9,
                      m.dv[1].vram / 1e9);
-    m.store = std::make_unique<ExpertStore>(queues[0]->get_context(), m.cat, m.ck, false);
-    const auto ls = m.store->load(opt.load_threads);
-    if (opt.verbose) std::fprintf(stderr, "[tp] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
+    m.store = std::make_unique<ExpertStore>(queues[0]->get_context(), m.cat, m.ck, false, !opt.full_vram);
+    if (!opt.full_vram) {
+        const auto ls = m.store->load(opt.load_threads);
+        if (opt.verbose) std::fprintf(stderr, "[tp] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
+    }
     m.build_cache();
     reset();
 }
