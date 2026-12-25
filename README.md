@@ -24,7 +24,7 @@ Numbers, hardware and methodology: [docs/benchmarks.md](docs/benchmarks.md).
 The routed experts (47.9 GB of MXFP4) stay in **pinned system RAM**. VRAM holds the dense weights
 (repacked to 8-bit, ~4.6 GB), the KV cache (reserved first, so context is never traded away) and,
 with whatever is left, a cache of the most-used experts. Experts that aren't cached are computed
-on the CPU with AVX-512 while the GPU runs the layer's mixer: the model's "shortcut MoE" decides
+on the CPU (AVX-512 or AVX2) while the GPU runs the layer's mixer: the model's "shortcut MoE" decides
 a layer's experts before its mixer runs, which gives the CPU a head start. With several GPUs, a
 planner splits the layers so each card caches the experts of its own layers.
 
@@ -32,12 +32,16 @@ Details: [docs/design.md](docs/design.md). Model internals: [docs/architecture.m
 
 ## Requirements
 
-- 1–4 Intel Arc Battlemage GPUs (B50 16 GB, B60 24 GB, B65/B70 32 GB). Other GPUs are not supported.
+- 1–4 Intel Arc Battlemage GPUs (B50 16 GB, B60 24 GB, B65/B70 32 GB). The consumer cards B580 (12 GB)
+  and B570 (10 GB) use the same chip as the B50/B60 and are **experimental**: only simulated so far, on a B70
+  limited to that much VRAM. Other GPUs are not supported.
 - **System RAM: 64 GB minimum, 96–128 GB recommended** (47.9 GB of experts are pinned).
+  On a 64 GB host start the server with `--swap-gb 0 --prefix-cache-gb 1`. With less RAM, use the
+  [SSD mode](#little-ram-experts-on-the-ssd).
   With `--full-vram` there is no pinned copy, but every expert has to fit in VRAM (e.g. 2× 32 GB with
   `--no-mtp --kv-gb 7`).
-- An x86-64 CPU. **AVX-512** (e.g. AMD Zen 4/5) is needed for the CPU expert path; without it,
-  uncached experts are read by the GPU over PCIe, which is slower at low expert coverage. Host
+- An x86-64 CPU. **AVX-512 or AVX2** (with FMA) runs the CPU expert path, with identical results; without
+  either, uncached experts are read by the GPU over PCIe, which is slower at low expert coverage. Host
   memory bandwidth matters at low coverage.
 - Linux with the `xe` kernel driver (kernel 6.17 or newer) and a current Intel compute runtime;
   Docker.
@@ -101,8 +105,31 @@ Useful options:
 | `--swap-gb G` | 8 | host memory for preempted long sessions |
 | `--static-cache` | | freeze the expert cache (exact seed reproducibility below 100% coverage) |
 | `--full-vram` | | load every expert straight into VRAM, no host RAM copy; stops with a budget report if they don't fit |
+| `--ssd-ram-gb G` | | keep the experts on the SSD, with a RAM cache of G GB (hosts with less than 64 GB RAM) |
+| `--vision-w8` | | 8-bit vision tower (1.9 instead of 3.3 GB, slightly less accurate) |
 | `--vram-gb G` | | use at most G GB per GPU (simulate a smaller card) |
 | `--split B` | planner | first block on GPU 1 (2 GPUs) |
+
+### Little RAM: experts on the SSD
+
+`--ssd-ram-gb G` reads experts from the model files on demand and keeps the most used ones in a RAM
+cache of G GB. The math is the same as with everything in RAM (identical output for the same experts in
+VRAM). Put the model on a fast NVMe drive connected to the CPU; `nemo_ssdbench --model DIR` measures it.
+A starting point for 10–12 GB of VRAM and 16 GB of RAM (tight: the server needs 2–3 GB on top of the cache):
+
+```bash
+NEMO_PUBLISH=8000 scripts/dev.sh bash -c './build/nemo_serve --model $NEMO_MODEL --host 0.0.0.0 --port 8000 \
+    --ssd-ram-gb 9 --vision-w8 --sessions 4 --kv-gb 0.5 --prefix-cache-gb 0.5 --swap-gb 0'
+```
+
+Measured on one B70 limited to 10 GB of VRAM (Ryzen 9 9900X, text only, one session):
+
+| SSD | RAM cache | Decode | 4.6K-token prompt |
+|---|---|---|---|
+| PCIe 4.0 (Crucial T500) | 10 GB | 17 tok/s | 251 tok/s |
+| PCIe 5.0 (XPG Mars 980 Blade) | 10 GB | 22 tok/s | 387 tok/s |
+
+More numbers: [docs/benchmarks.md](docs/benchmarks.md#experts-on-the-ssd). MTP is off in this mode, and several sessions share the drive's bandwidth.
 
 ## Tools
 
@@ -113,6 +140,7 @@ Useful options:
 | `nemo_run` | generation, benchmarks (`--sessions`, `--profile`), parity checks (`--parity-ref`, `--bf16`) |
 | `nemo_serve` | OpenAI-compatible server |
 | `nemo_loadtest` | scheduler scenarios (agent + subagents) without HTTP |
+| `nemo_ssdbench` | expert read speed of the SSD that holds the model |
 | `nemo_kbench`, `nemo_cpubench` | kernel benchmarks and correctness checks against FP64 |
 | `test_core`, `test_layout` | unit tests (no GPU / model needed for `test_layout`) |
 
@@ -144,7 +172,9 @@ Tests: `tests/serve/smoke.py`, `bench.py`, `prefix.py` (against a running server
 - `--tp` (tensor-parallel decode) is experimental: single session, no MTP/vision/batched prefill.
 - MTP doesn't help on a single card (verify rows multiply the CPU work for uncached experts).
 - Prompt processing below full expert coverage is limited by PCIe and host RAM bandwidth.
-- The CPU expert path needs AVX-512 (no AVX2 kernel yet).
+- The AVX2 expert path gives the same results as AVX-512, but its speed on CPUs without AVX-512 hasn't been measured.
+- SSD mode (`--ssd-ram-gb`) is new: tested on one B70 limited to 10–13 GB of VRAM, not yet on a machine
+  that really has little RAM.
 
 ## Acknowledgements
 

@@ -5,7 +5,7 @@
 // Measures, per GPU: VRAM read bandwidth (kernel), D2D copy, H2D/D2H memcpy from
 // pinned host memory at several transfer sizes (incl. one routed expert, 3.19 MiB),
 // zero-copy kernel reads of malloc_host memory, kernel submit round-trip latency,
-// concurrent H2D on all GPUs, and host DRAM read bandwidth (AVX-512, all threads).
+// concurrent H2D on all GPUs, and host DRAM read bandwidth (AVX-512 or AVX2, all threads).
 #include <immintrin.h>
 #include <sycl/sycl.hpp>
 
@@ -198,7 +198,26 @@ __attribute__((target("avx512f"))) uint64_t read_avx512(const uint8_t* p, size_t
     return uint64_t(_mm512_reduce_add_epi64(acc));
 }
 
+__attribute__((target("avx2"))) uint64_t read_avx2(const uint8_t* p, size_t n) {
+    __m256i acc = _mm256_setzero_si256();
+    for (size_t i = 0; i + 128 <= n; i += 128) {
+        const __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + i + 32));
+        const __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + i + 64));
+        const __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + i + 96));
+        acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3)));
+    }
+    alignas(32) uint64_t v[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(v), acc);
+    return v[0] + v[1] + v[2] + v[3];
+}
+
 void bench_host_dram(const Args& a) {
+    const bool v512 = __builtin_cpu_supports("avx512f");
+    if (!v512 && !__builtin_cpu_supports("avx2")) {
+        std::printf("\n== Host DRAM read: skipped (needs AVX2 or AVX-512) ==\n");
+        return;
+    }
     const size_t bytes = a.host_gib << 30;
     auto* buf = static_cast<uint8_t*>(std::aligned_alloc(4096, bytes));
     if (!buf) {
@@ -216,7 +235,7 @@ void bench_host_dram(const Args& a) {
             });
         for (auto& x : th) x.join();
     }
-    std::printf("\n== Host DRAM read (AVX-512, %zu GiB) ==\n", a.host_gib);
+    std::printf("\n== Host DRAM read (%s, %zu GiB) ==\n", v512 ? "AVX-512" : "AVX2", a.host_gib);
     for (unsigned nt : {1u, hw / 4, hw / 2, hw}) {
         if (nt == 0) continue;
         double best = 0;
@@ -227,7 +246,7 @@ void bench_host_dram(const Args& a) {
             for (unsigned t = 0; t < nt; ++t)
                 th.emplace_back([&, t] {
                     const size_t chunk = (bytes / nt) & ~size_t(255);
-                    sink += read_avx512(buf + t * chunk, chunk);
+                    sink += v512 ? read_avx512(buf + t * chunk, chunk) : read_avx2(buf + t * chunk, chunk);
                 });
             for (auto& x : th) x.join();
             double s = std::chrono::duration<double>(Clock::now() - t0).count();

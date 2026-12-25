@@ -1,4 +1,4 @@
-// CPU cold-expert path: AVX-512 MXFP4 expert FFN over pinned host memory.
+// CPU cold-expert path: AVX-512 or AVX2 MXFP4 expert FFN over pinned host memory.
 //
 // Same math and slot layout as kernels/mxfp4_expert_esimd.hpp (FP32 accumulation,
 // exact E2M1 lookup), so it doubles as a fast CPU reference. The GPU sends the
@@ -43,7 +43,13 @@ private:
     bool stop_ = false;
 };
 
-bool has_avx512();
+// Instruction set of the expert kernels: the best one the CPU has (NEMO_CPU_ISA=avx512|avx2|none
+// lowers it, for tests). AVX2 and AVX-512 give bit-identical results. Isa::None: no CPU path.
+enum class Isa { None = 0, Avx2 = 1, Avx512 = 2 };
+Isa isa();
+bool isa_supported(Isa i);
+const char* isa_name(Isa i);
+void set_isa(Isa i);  // benchmarks/tests; throws if the CPU lacks it
 
 // y[768] = sum_e gate[e] * W2_e act(W1_e z) for n_experts slots (on-disk layout).
 // scratch must hold n_experts * 4096 floats.

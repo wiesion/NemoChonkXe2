@@ -11,7 +11,8 @@ The model has 47.9 GB of routed MXFP4 experts plus ~4.6 GB of dense weights (W8)
 card holds it, so the default is **hybrid offload on any GPU count**:
 
 - All routed experts live in **pinned host RAM** (`malloc_host`, loaded with `pread`, no
-  mmap-then-copy). 64 GB of host RAM is the minimum, 96–128 GB recommended.
+  mmap-then-copy). 64 GB of host RAM is the minimum, 96–128 GB recommended; with less, see
+  [Experts on the SSD](#experts-on-the-ssd).
 - VRAM holds the dense trunk (W8), the vision tower, the MTP dense part, the KV pool, GDP state and
   workspaces.
 - **The KV pool is reserved before the expert cache** (default: 1/8 of all VRAM, `--kv-gb`), so long
@@ -26,7 +27,7 @@ Three ways to serve an expert that is not in VRAM:
 
 1. **GPU zero-copy** read of pinned host memory (~13 GB/s on a Gen4 x8 link).
 2. **PCIe DMA** into VRAM staging slabs.
-3. **CPU compute** (AVX-512 MXFP4 kernels): only the 768-float latent goes to the host.
+3. **CPU compute** (AVX-512 or AVX2 MXFP4 kernels): only the 768-float latent goes to the host.
 
 All three read the same host DRAM, so their combined bandwidth is capped by it. The CPU path alone
 saturates it, so it is the default for decode misses. The router writes tagged expert IDs to
@@ -35,7 +36,27 @@ uncached polling loads (SYCL atomics on host memory are not coherent on BMG; see
 `tools/nemo_hostsync.cpp`). Because of the shortcut MoE, the CPU work starts before the mixer runs.
 
 Prefill (many rows per expert) stages each layer's uncached experts into two VRAM slabs by bulk DMA,
-double-buffered against compute.
+double-buffered against compute. On small cards the slabs shrink to the VRAM budget and the rest of a
+layer is read zero-copy.
+
+The AVX2 kernels follow the operation order of the AVX-512 ones, so both give bit-identical results
+(`nemo_cpubench` checks this). `NEMO_CPU_ISA=avx2|none` forces a lower level for tests.
+
+### Experts on the SSD
+
+`--ssd-ram-gb G` (opt-in, `src/runtime/ssd_tier.*`) is for hosts that can't pin 47.9 GB. The model files
+are the full expert set and a RAM cache of G GB (LFU with aging, warmed from the usage profile) holds
+the most used experts.
+
+- Each expert keeps a unique address in a reserved, inaccessible range, so pointer tables and the
+  router's tagged IDs work unchanged. Only the CPU workers resolve these addresses.
+- **Decode:** the worker takes the missed experts from the RAM cache, or reads them with `O_DIRECT`
+  (512 KiB requests, 16 threads), then computes them as usual.
+- **Prefill:** after a layer's router, the host reads back the picks and streams just the uncached
+  experts the chunk uses into one VRAM slab. If they don't fit, the chunk is split into row groups,
+  which re-reads experts, so the slab gets most of the free VRAM.
+- The dynamic VRAM cache only promotes experts that are already in RAM.
+- Not available with `--tp` or `--full-vram`; MTP is off. Token embeddings (1.6 GB) are still pinned.
 
 ### Expert cache
 
@@ -167,5 +188,7 @@ min_p, top_k, seed (defaults T = 1.0, min_p = 0.005 as on the model card).
   an explicit bounds check.
 - SYCL atomics on host USM are not coherent between GPU and CPU; use uncached LSC loads/stores and
   system-scope fences (`tools/nemo_hostsync.cpp`).
+- `O_DIRECT` reads into `malloc_host` memory fail with `EFAULT`. Anonymous memory imported with
+  `prepare_for_device_copy` takes direct reads and copies to the GPU at full PCIe speed.
 - SLM does not persist across launches; recurrent state lives in VRAM.
 - Total cold-expert bandwidth equals host DRAM bandwidth, whichever path serves the misses.

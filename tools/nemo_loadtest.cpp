@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
         else if (a == "--swap-gb") so.swap_gb = std::stod(next());
         else if (a == "--swap-min") so.swap_min_tokens = std::stoi(next());
         else if (a == "--static-cache") opt.static_cache = true;
+        else if (a == "--ssd-ram-gb") opt.ssd_ram_gb = std::stod(next()), opt.mtp = 0, so.mtp = false;
         else if (a == "--no-mtp") opt.mtp = 0, so.mtp = false;
         else if (a == "--mtp") opt.mtp = std::stoi(next()), so.mtp_min_coverage = 0;
         else if (a == "--sessions") opt.sessions = std::stoi(next());

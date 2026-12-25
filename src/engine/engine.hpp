@@ -33,6 +33,7 @@ class ThreadPool;
 }
 struct Mat;
 class TpEngine;
+class SsdTier;
 
 struct EngineOptions {
     int ctx = 8192;             // KV capacity (tokens)
@@ -58,6 +59,8 @@ struct EngineOptions {
     double mtp_cache_frac = 0.25; // below full coverage: share of the MTP layer's 512 experts kept in VRAM (drafts skip the rest)
     bool static_cache = false;  // no dynamic expert-cache swaps (reproducible numerics below 100% coverage)
     bool full_vram = false;     // every routed expert in VRAM, no pinned host copy; throws if they don't fit
+    double ssd_ram_gb = 0;      // > 0: experts stay on the SSD, with a pinned RAM cache of this size (hosts with little RAM); no MTP / --tp
+    int ssd_threads = 16;       // concurrent SSD reads (512 KiB each)
     int sessions = 1;           // concurrent sessions (GDP state slots, KV page tables); > 1 needs W8 + batched prefill, no MTP
 };
 
@@ -275,6 +278,9 @@ private:
     Checkpoint ck_;
     Catalog cat_;
     std::unique_ptr<ExpertStore> store_;
+    std::unique_ptr<SsdTier> ssd_;  // --ssd-ram-gb: expert addresses are ids into this cache, never dereferenced
+    void ssd_stage(Block& b, Dev& d, const int32_t* ids, int rows, int& taken);
+    std::vector<int> dyn_pins_;     // experts pinned in the RAM cache while a dynamic-cache update copies them
     std::vector<std::unique_ptr<Block>> blocks_;
     std::vector<int> block_dev_;
     int vision_dev_ = 0;          // GPU of the vision tower (layout planner)

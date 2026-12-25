@@ -2,9 +2,13 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace nemo::cpu {
 
@@ -64,7 +68,35 @@ void ThreadPool::parallel_for(int n, const std::function<void(int)>& fn) {
     while (active_.load(std::memory_order_acquire) != 0) _mm_pause();
 }
 
-bool has_avx512() { return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"); }
+// ---- Instruction set --------------------------------------------------------
+
+bool isa_supported(Isa i) {
+    if (i == Isa::Avx512) return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+    if (i == Isa::Avx2) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return true;
+}
+
+const char* isa_name(Isa i) { return i == Isa::Avx512 ? "AVX-512" : i == Isa::Avx2 ? "AVX2" : "none"; }
+
+static Isa detect_isa() {
+    Isa best = isa_supported(Isa::Avx512) ? Isa::Avx512 : isa_supported(Isa::Avx2) ? Isa::Avx2 : Isa::None;
+    if (const char* v = std::getenv("NEMO_CPU_ISA")) {  // can only lower the detected level
+        if (!std::strcmp(v, "none")) best = Isa::None;
+        else if (!std::strcmp(v, "avx2")) best = std::min(best, Isa::Avx2);
+        else if (std::strcmp(v, "avx512")) throw std::runtime_error("NEMO_CPU_ISA must be avx512, avx2 or none");
+    }
+    return best;
+}
+
+static std::atomic<Isa>& isa_state() {
+    static std::atomic<Isa> s{detect_isa()};
+    return s;
+}
+Isa isa() { return isa_state().load(std::memory_order_relaxed); }
+void set_isa(Isa i) {
+    if (!isa_supported(i)) throw std::runtime_error(std::string(isa_name(i)) + " is not supported by this CPU");
+    isa_state().store(i);
+}
 
 // ---- MXFP4 kernels ----------------------------------------------------------
 
@@ -170,10 +202,67 @@ __attribute__((target("avx512f,avx512bw"))) inline void row_dot_multi_avx512(con
     for (int j = 0; j < nx; ++j) out[j] = _mm512_reduce_add_ps(_mm512_add_ps(acc0[j], acc1[j]));
 }
 
+// AVX2 + FMA version of the two kernels above. Each 16-lane register becomes a pair of 8-lane
+// ones and the operation order (including the final reduction) is the same, so results match the
+// AVX-512 kernels bit for bit (checked by nemo_cpubench). The nibbles are looked up as int8 2*E2M1
+// (exact) and the factor 1/2 moves into the power-of-two block scale.
+__attribute__((target("avx2,fma"), always_inline)) inline void dot_avx2(const uint8_t* packed, const uint8_t* scales,
+                                                                        const float* const* xd, int nx, float* out, int k) {
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask = _mm_set1_epi8(0xF);
+    __m256 acc[8][2][2];  // [vector][even/odd block][low/high 8 lanes]
+    for (int j = 0; j < nx; ++j)
+        for (int o = 0; o < 2; ++o) acc[j][o][0] = acc[j][o][1] = _mm256_setzero_ps();
+    const int blocks = k / 32;
+    for (int b = 0; b < blocks; ++b) {
+        if ((b & 1) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + b * 16 + 512), _MM_HINT_T0);
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + b * 16));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(v, mask));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(v, 4), mask));
+        const __m256 lo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+        const __m256 lo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+        const __m256 hi0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+        const __m256 hi1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+        const __m256 s = _mm256_set1_ps(0.5f * e8m0(scales[b]));
+        for (int j = 0; j < nx; ++j) {
+            const float* x = xd[j] + b * 32;
+            __m256 d0 = _mm256_mul_ps(lo0, _mm256_loadu_ps(x));
+            __m256 d1 = _mm256_mul_ps(lo1, _mm256_loadu_ps(x + 8));
+            d0 = _mm256_fmadd_ps(hi0, _mm256_loadu_ps(x + 16), d0);
+            d1 = _mm256_fmadd_ps(hi1, _mm256_loadu_ps(x + 24), d1);
+            acc[j][b & 1][0] = _mm256_fmadd_ps(d0, s, acc[j][b & 1][0]);
+            acc[j][b & 1][1] = _mm256_fmadd_ps(d1, s, acc[j][b & 1][1]);
+        }
+    }
+    for (int j = 0; j < nx; ++j) {
+        const __m256 r = _mm256_add_ps(_mm256_add_ps(acc[j][0][0], acc[j][1][0]), _mm256_add_ps(acc[j][0][1], acc[j][1][1]));
+        __m128 q = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps(r, 1));
+        q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+        out[j] = _mm_cvtss_f32(_mm_add_ss(q, _mm_shuffle_ps(q, q, 1)));
+    }
+}
+
+__attribute__((target("avx2,fma"))) float row_dot_avx2(const uint8_t* packed, const uint8_t* scales, const float* xd, int k) {
+    float out;
+    dot_avx2(packed, scales, &xd, 1, &out, k);
+    return out;
+}
+
+__attribute__((target("avx2,fma"))) void row_dot_multi_avx2(const uint8_t* packed, const uint8_t* scales, const float* const* xd,
+                                                            int nx, float* out, int k) {
+    dot_avx2(packed, scales, xd, nx, out, k);
+}
+
+using RowDot = float (*)(const uint8_t*, const uint8_t*, const float*, int);
+using RowDotMulti = void (*)(const uint8_t*, const uint8_t*, const float* const*, int, float*, int);
+RowDot row_dot_fn() { return isa() == Isa::Avx512 ? row_dot_avx512 : row_dot_avx2; }
+RowDotMulti row_dot_multi_fn() { return isa() == Isa::Avx512 ? row_dot_multi_avx512 : row_dot_multi_avx2; }
+
 }  // namespace
 
 void experts_forward(ThreadPool& pool, const uint8_t* const* slots, const float* gate, int n_experts, const float* z,
                      float* y, float* scratch) {
+    const RowDot row_dot = row_dot_fn();
     alignas(64) float zd[kLatent];
     deinterleave(z, zd, kLatent);
 
@@ -186,7 +275,7 @@ void experts_forward(ThreadPool& pool, const uint8_t* const* slots, const float*
         const uint8_t* slot = slots[e];
         float* h = scratch + size_t(e) * kHidden;
         for (int r = r0; r < r0 + kUpTile; ++r)
-            h[r] = clamped_relu2(row_dot_avx512(slot + kW1 + size_t(r) * (kLatent / 2), slot + kW1S + size_t(r) * (kLatent / 32), zd, kLatent));
+            h[r] = clamped_relu2(row_dot(slot + kW1 + size_t(r) * (kLatent / 2), slot + kW1S + size_t(r) * (kLatent / 32), zd, kLatent));
     });
 
     // Deinterleave hidden activations in place per expert (cheap: 40K floats).
@@ -201,7 +290,7 @@ void experts_forward(ThreadPool& pool, const uint8_t* const* slots, const float*
             float acc = 0.f;
             for (int e = 0; e < n_experts; ++e) {
                 const uint8_t* slot = slots[e];
-                acc += gate[e] * row_dot_avx512(slot + kW2 + size_t(r) * (kHidden / 2), slot + kW2S + size_t(r) * (kHidden / 32),
+                acc += gate[e] * row_dot(slot + kW2 + size_t(r) * (kHidden / 2), slot + kW2S + size_t(r) * (kHidden / 32),
                                                 hd.data() + size_t(e) * kHidden, kHidden);
             }
             y[r] = acc;
@@ -215,6 +304,7 @@ void experts_forward_rows(ThreadPool& pool, const uint8_t* const* uslots, int nu
                           const float* pgate, const float* z, int ld_z, int nrows, float* y, int ld_y, std::vector<float>& scratch) {
     const int npair = off[nu];
     if (npair == 0) return;
+    const RowDotMulti row_dot_multi = row_dot_multi_fn();
     scratch.resize(size_t(nrows) * kLatent + size_t(npair) * kHidden * 2);
     float* zd = scratch.data();
     float* h = zd + size_t(nrows) * kLatent;
@@ -232,7 +322,7 @@ void experts_forward_rows(ThreadPool& pool, const uint8_t* const* uslots, int nu
             for (int j = 0; j < nx; ++j) xs[j] = zd + size_t(prow[p0 + j]) * kLatent;
             float o[8];
             for (int r = r0; r < r0 + kUpTile; ++r) {
-                row_dot_multi_avx512(slot + kW1 + size_t(r) * (kLatent / 2), slot + kW1S + size_t(r) * (kLatent / 32), xs, nx, o, kLatent);
+                row_dot_multi(slot + kW1 + size_t(r) * (kLatent / 2), slot + kW1S + size_t(r) * (kLatent / 32), xs, nx, o, kLatent);
                 for (int j = 0; j < nx; ++j) h[size_t(p0 + j) * kHidden + r] = clamped_relu2(o[j]);
             }
         }
@@ -251,7 +341,7 @@ void experts_forward_rows(ThreadPool& pool, const uint8_t* const* uslots, int nu
                     const float* xs[8];
                     for (int j = 0; j < nx; ++j) xs[j] = hd + size_t(p0 + j) * kHidden;
                     float o[8];
-                    row_dot_multi_avx512(slot + kW2 + size_t(r) * (kHidden / 2), slot + kW2S + size_t(r) * (kHidden / 32), xs, nx, o, kHidden);
+                    row_dot_multi(slot + kW2 + size_t(r) * (kHidden / 2), slot + kW2S + size_t(r) * (kHidden / 32), xs, nx, o, kHidden);
                     for (int j = 0; j < nx; ++j) acc[size_t(prow[p0 + j])] += pgate[p0 + j] * o[j];
                 }
             }

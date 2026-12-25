@@ -14,6 +14,7 @@
 #include <immintrin.h>
 
 #include "cpu/cpu_moe.hpp"
+#include "runtime/ssd_tier.hpp"
 #include "kernels/gdp_decode.hpp"
 #include "kernels/gdp_prefill.hpp"
 #include "kernels/gemv_bf16_esimd.hpp"
@@ -61,6 +62,7 @@ struct Engine::Dev {
     sycl::event join;
     std::vector<Block*> stage_order;
     uint8_t* slab[2] = {};
+    int slab_slots = 0;  // experts per slab; a layer's uncached experts beyond it are read zero-copy
     sycl::event stage_copy[2], stage_done[2];
     sycl::event dyn_copies;  // dynamic-cache update in flight
     std::vector<Block*> dyn_touched;
@@ -269,6 +271,12 @@ std::vector<uint16_t> Engine::concat_rows(const std::vector<std::string>& names,
 Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model_dir, const EngineOptions& opt)
     : dir_(model_dir), opt_(opt) {
     if (queues.empty()) throw std::runtime_error("Engine: no queues");
+    if (opt_.ssd_ram_gb > 0) {
+        if (opt_.full_vram || opt_.tp || opt_.alias_cache) throw std::runtime_error("--ssd-ram-gb can't be combined with --full-vram, --tp or --alias-cache");
+        if (cpu::isa() == cpu::Isa::None) throw std::runtime_error("--ssd-ram-gb needs a CPU with AVX2 or AVX-512");
+        if (opt_.sessions > 1 && opt_.ssd_ram_gb < 5) throw std::runtime_error("--ssd-ram-gb must be at least 5 with several sessions");
+        opt_.mtp = 0;  // verify rows would multiply the SSD reads
+    }
     if (opt_.full_vram) {
         if (opt_.alias_cache) throw std::runtime_error("--full-vram and --alias-cache are exclusive");
         opt_.mtp_cache_frac = 1.0;  // the MTP layer's experts are resident too
@@ -306,8 +314,13 @@ Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model
         for (auto& d : devs_) std::fprintf(stderr, " GPU%d %.2f / %.2f", d->index, plan_fixed_[size_t(d->index)] / 1e9, d->vram / 1e9);
         std::fprintf(stderr, "\n");
     }
-    store_ = std::make_unique<ExpertStore>(devs_[0]->q->get_context(), cat_, ck_, opt_.mtp > 0, !opt_.full_vram);
-    if (!opt_.full_vram) {
+    store_ = std::make_unique<ExpertStore>(devs_[0]->q->get_context(), cat_, ck_, opt_.mtp > 0, !opt_.full_vram && opt_.ssd_ram_gb <= 0);
+    if (opt_.ssd_ram_gb > 0) {
+        ssd_ = std::make_unique<SsdTier>(devs_[0]->q->get_context(), cat_, ck_, opt_.ssd_ram_gb, opt_.ssd_threads);
+        if (opt_.verbose)
+            std::fprintf(stderr, "[engine] experts on SSD (%s), pinned RAM cache %.2f GB (%d experts, %.1f%%)\n",
+                         ssd_->direct() ? "O_DIRECT" : "buffered reads", opt_.ssd_ram_gb, ssd_->slots(), 100.0 * ssd_->slots() / (cat_.experts.size() * 512.0));
+    } else if (!opt_.full_vram) {
         const auto ls = store_->load(opt_.load_threads);
         if (opt_.verbose) std::fprintf(stderr, "[engine] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
     }
@@ -321,9 +334,9 @@ Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model
             dp->q2 = std::make_unique<sycl::queue>(dp->q->get_context(), dp->q->get_device(), props);
         }
     build_segments();
-    cpu_miss_ = cache_coverage_ < 1.0 && !opt_.alias_cache && !fork_ && !std::getenv("NEMO_NO_CPU_MISS") && cpu::has_avx512();
-    if (cache_coverage_ < 1.0 && !cpu::has_avx512())
-        std::fprintf(stderr, "[engine] no AVX-512: uncached experts are read by the GPU over PCIe (slower decode)\n");
+    cpu_miss_ = cache_coverage_ < 1.0 && !opt_.alias_cache && !fork_ && !std::getenv("NEMO_NO_CPU_MISS") && cpu::isa() != cpu::Isa::None;
+    if (cache_coverage_ < 1.0 && cpu::isa() == cpu::Isa::None)
+        std::fprintf(stderr, "[engine] no AVX-512 or AVX2: uncached experts are read by the GPU over PCIe (slower decode)\n");
     if (cpu_miss_) {
         Dev& d0 = *devs_[0];
         for (auto& b : blocks_)
@@ -347,12 +360,14 @@ Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model
             dp->q->memset(dp->nmiss, 0, 64).wait();
         }
         int threads = 6;
+        if (cpu::isa() == cpu::Isa::Avx2)  // half the vector width: more cores to reach the DRAM limit
+            threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 8);
         if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::max(1, std::atoi(v));
         miss_pool_ = std::make_unique<cpu::ThreadPool>(threads);
         miss_pool_->set_spin_us(3000);
         miss_scratch_.resize(16 * 4096);
         miss_thread_ = std::thread([this] { cpu_miss_worker(); });
-        if (opt_.verbose) std::fprintf(stderr, "[engine] decode cache misses computed on the CPU (%d threads)\n", threads);
+        if (opt_.verbose) std::fprintf(stderr, "[engine] decode cache misses computed on the CPU (%s, %d threads)\n", cpu::isa_name(cpu::isa()), threads);
         if (opt_.sessions > 1) {
             const int R = std::min(opt_.sessions + kCpuPfRows, opt_.prefill_chunk);
             for (int mb = 0; mb < 2; ++mb) {
@@ -973,17 +988,35 @@ void Engine::build_expert_tables() {
         };
         place(slots_all);
         // Staging slabs for batched prefill: 2 x (max uncached experts per layer), carved from the cache.
-        const bool stage = max_uncached() > 0 && prefill_enabled() && !opt_.alias_cache && !std::getenv("NEMO_NO_STAGE");
+        // Small cards: the slabs shrink to what the budget holds (the rest of a layer stays zero-copy).
+        bool stage = max_uncached() > 0 && prefill_enabled() && !opt_.alias_cache && !std::getenv("NEMO_NO_STAGE");
         int nunc = 0;
         if (stage) {
             for (int it = 0; it < 8; ++it) {
                 const int need = max_uncached();
                 if (need <= nunc) break;
+                if (ssd_) {  // one slab of any size: only the experts a chunk uses are read into it
+                    // A slab smaller than a chunk's experts re-reads them per row group (3-4x slower prompts),
+                    // while the RAM cache makes up for VRAM slots: the slab goes first.
+                    nunc = int(std::min<long>(need, slots_all * 5 / 6));
+                    if (const char* v = std::getenv("NEMO_SSD_SLAB")) nunc = std::min(nunc, std::max(16, std::atoi(v)));  // tests
+                    place(std::max(0L, slots_all - nunc));
+                    break;
+                }
                 nunc = need;
                 place(std::max(0L, slots_all - 2L * nunc));
             }
+            if (!ssd_) nunc = int(std::min<long>(nunc, slots_all / 2));
+            if (ssd_ && nunc < 16) throw std::runtime_error("--ssd-ram-gb: not enough free VRAM for prefill (reduce --kv-gb / --ctx, or use --no-vision)");
+            if (nunc < 8) {  // no room worth staging into: everything stays on the host
+                stage = false;
+                place(0);
+            }
+        }
+        if (stage) {
+            d.slab_slots = nunc;
             d.slab[0] = d.dev<uint8_t>(size_t(nunc) * slot);
-            d.slab[1] = d.dev<uint8_t>(size_t(nunc) * slot);
+            if (!ssd_) d.slab[1] = d.dev<uint8_t>(size_t(nunc) * slot);
             d.qc = std::make_unique<sycl::queue>(d.q->get_context(), d.q->get_device(), sycl::property::queue::in_order());
             d.stage_order.clear();
         }
@@ -998,9 +1031,9 @@ void Engine::build_expert_tables() {
             b->uncached.clear();
             int vi = 0;
             for (int e = 0; e < 512; ++e) {
-                const uint8_t* host = store_->pinned() ? store_->expert(b->moe_ordinal, e) : nullptr;
+                const uint8_t* host = ssd_ ? ssd_->address(b->moe_ordinal, e) : store_->pinned() ? store_->expert(b->moe_ordinal, e) : nullptr;
                 if (keep[size_t(l)][size_t(e)]) {
-                    if (host) d.q->memcpy(vram + size_t(vi) * slot, host, slot);
+                    if (host && !ssd_) d.q->memcpy(vram + size_t(vi) * slot, host, slot);
                     else direct.push_back({b->moe_ordinal, e, vram + size_t(vi) * slot, d.q});
                     table[size_t(e)] = vram + size_t(vi) * slot;
                     ++vi;
@@ -1019,13 +1052,13 @@ void Engine::build_expert_tables() {
                 d.q->memcpy(b->cpu_table, ct.data(), 512 * sizeof(void*)).wait();
             }
             if (stage && b != mtp_.get()) {
-                for (int sl = 0; sl < 2; ++sl) {
+                for (int sl = 0; sl < (ssd_ ? 1 : 2); ++sl) {
                     std::vector<const uint8_t*> st(table);
-                    for (size_t i = 0; i < b->uncached.size(); ++i) st[size_t(b->uncached[i])] = d.slab[sl] + i * slot;
+                    for (size_t i = 0; i < std::min(b->uncached.size(), size_t(d.slab_slots)); ++i) st[size_t(b->uncached[i])] = d.slab[sl] + i * slot;
                     b->stage_table[sl] = d.dev<const uint8_t*>(512);
                     d.q->memcpy(b->stage_table[sl], st.data(), 512 * sizeof(void*)).wait();
                 }
-                d.stage_order.push_back(b);
+                if (!ssd_) d.stage_order.push_back(b);
             }
         }
         // dynamic-cache bookkeeping
@@ -1056,12 +1089,25 @@ void Engine::build_expert_tables() {
             std::fprintf(stderr,
                          "[engine] GPU%d: %d MoE layers, expert cache %d/%d slots (%.1f%%; per layer %d..%d, %s), VRAM used %.2f GB%s\n",
                          d.index, n_layers_trunk, cached, n_layers_trunk * 512, 100.0 * cached / std::max(1, n_layers_trunk * 512), min_c, max_c,
-                         use_prof ? "by usage profile" : "no profile", d.vram / 1e9, stage ? " (incl. 2 prefill staging slabs)" : "");
+                         use_prof ? "by usage profile" : "no profile", d.vram / 1e9, stage ? " (incl. prefill staging)" : "");
     }
-    if (opt_.full_vram) {
+    if (opt_.full_vram || ssd_) {
         const auto ls = store_->load_direct(direct, opt_.load_threads);
         if (opt_.verbose)
-            std::fprintf(stderr, "[engine] full VRAM: %.2f GB of experts streamed from disk in %.1f s, no host copy\n", ls.bytes / 1e9, ls.seconds);
+            std::fprintf(stderr, "[engine] %.2f GB of experts streamed from disk to VRAM in %.1f s, no host copy\n", ls.bytes / 1e9, ls.seconds);
+    }
+    if (ssd_) {  // fill the RAM cache with the hottest experts that are not in VRAM
+        std::vector<std::pair<uint64_t, int>> hot;
+        for (auto& b : blocks_)
+            if (b->moe_ordinal >= 0)
+                for (int e : b->uncached) hot.emplace_back(prof_counts_[size_t(b->moe_ordinal) * 512 + size_t(e)], ssd_->id(b->moe_ordinal, e));
+        std::stable_sort(hot.begin(), hot.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        std::vector<int> ids;
+        for (auto& h : hot) ids.push_back(h.second);
+        const auto t0 = std::chrono::steady_clock::now();
+        ssd_->warm(ids);
+        if (opt_.verbose)
+            std::fprintf(stderr, "[engine] RAM cache warmed in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     cache_coverage_ = layers_total ? double(cached_total) / (512.0 * layers_total) : 0.0;
     dyn_cache_ = cache_coverage_ < 1.0 && !opt_.alias_cache && !opt_.static_cache && !std::getenv("NEMO_NO_DYNCACHE");
@@ -1309,6 +1355,13 @@ void Engine::cache_maintain(bool count_hits, bool force) {
             std::vector<int> unc(b->uncached), cac;
             for (int e = 0; e < 512; ++e)
                 if (b->slot_of[size_t(e)] >= 0) cac.push_back(e);
+            if (ssd_)  // only experts already in RAM move to VRAM (no reads here)
+                unc.erase(std::remove_if(unc.begin(), unc.end(), [&](int e) {
+                    const int id = ssd_->id(b->moe_ordinal, e);
+                    if (!ssd_->try_acquire(id)) return true;
+                    ssd_->release(&id, 1);
+                    return false;
+                }), unc.end());
             std::sort(unc.begin(), unc.end(), [&](int a, int x) { return b->score[size_t(a)] > b->score[size_t(x)]; });
             std::sort(cac.begin(), cac.end(), [&](int a, int x) { return b->score[size_t(a)] < b->score[size_t(x)]; });
             for (size_t i = 0; i < std::min(unc.size(), cac.size()); ++i) {
@@ -1320,6 +1373,22 @@ void Engine::cache_maintain(bool count_hits, bool force) {
         if (cand.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& x) { return a.first > x.first; });
         for (size_t i = 0; i < std::min(cand.size(), size_t(kDynMaxSwaps)); ++i) swaps.push_back(cand[i].second);
+        std::vector<const uint8_t*> src;
+        if (ssd_) {
+            std::vector<Swap> ok;
+            for (auto& sw : swaps) {
+                const int id = ssd_->id(sw.b->moe_ordinal, sw.e);
+                if (const uint8_t* p = ssd_->try_acquire(id)) {  // pinned until the copy has landed (cache_poll)
+                    ok.push_back(sw);
+                    src.push_back(p);
+                    dyn_pins_.push_back(id);
+                }
+            }
+            swaps.swap(ok);
+            if (swaps.empty()) continue;
+        } else {
+            for (auto& sw : swaps) src.push_back(store_->expert(sw.b->moe_ordinal, sw.e));
+        }
         dyn_swaps_ += long(swaps.size());
         d.q->wait();
         d.qc->wait();
@@ -1345,12 +1414,12 @@ void Engine::cache_maintain(bool count_hits, bool force) {
                 if (!final_ && vram)  // newly cached experts stay on host until their copy lands
                     for (auto& sw : swaps)
                         if (sw.b == b && sw.e == e) vram = false;
-                const uint8_t* p = vram ? b->cache_vram + size_t(s2) * slot : store_->expert(b->moe_ordinal, e);
+                const uint8_t* p = vram ? b->cache_vram + size_t(s2) * slot : ssd_ ? ssd_->address(b->moe_ordinal, e) : store_->expert(b->moe_ordinal, e);
                 t[e] = p;
                 t[3 * 512 + e] = vram ? p : reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(p) | 1u);
                 for (int sl = 0; sl < 2; ++sl) {
                     const int ui = b->unc_idx[size_t(e)];
-                    t[512 * (1 + sl) + e] = (ui >= 0 && d.slab[sl]) ? d.slab[sl] + size_t(ui) * slot : p;
+                    t[512 * (1 + sl) + e] = (ui >= 0 && ui < d.slab_slots) ? d.slab[sl] + size_t(ui) * slot : p;
                 }
             }
         };
@@ -1361,7 +1430,7 @@ void Engine::cache_maintain(bool count_hits, bool force) {
         }
         sycl::event e1 = d.q->ext_oneapi_submit_barrier();
         d.qc->ext_oneapi_submit_barrier({e1});
-        for (auto& sw : swaps) d.qc->memcpy(sw.b->cache_vram + size_t(sw.s) * slot, store_->expert(sw.b->moe_ordinal, sw.e), slot);
+        for (size_t i = 0; i < swaps.size(); ++i) d.qc->memcpy(swaps[i].b->cache_vram + size_t(swaps[i].s) * slot, src[i], slot);
         d.dyn_copies = d.qc->ext_oneapi_submit_barrier();
         d.dyn_touched = touched;
         d.dyn_pending = true;
@@ -1387,6 +1456,11 @@ void Engine::cache_poll(bool block) {
         for (Block* b : d.dyn_touched) upload_tables(d, *b, true);
         d.dyn_touched.clear();
         d.dyn_pending = false;
+    }
+    if (!dyn_pins_.empty() && std::none_of(devs_.begin(), devs_.end(), [](auto& d) { return d->dyn_pending; })) {
+        ssd_->release(dyn_pins_.data(), int(dyn_pins_.size()));
+        for (int id : dyn_pins_) ssd_->demote(id);
+        dyn_pins_.clear();
     }
 }
 
@@ -1827,14 +1901,65 @@ static void stage_issue(Engine::Dev& d, const ExpertStore& store, uint64_t slot)
         const auto* b = d.stage_order[size_t(d.stage_issued % n)];
         const auto& u = b->uncached;
         d.stage_copy[sl] = d.qc->ext_oneapi_submit_barrier({d.stage_done[sl]});
-        for (size_t i = 0; i < u.size();) {  // one copy per run of consecutive expert ids
+        const size_t nu = std::min(u.size(), size_t(d.slab_slots));
+        for (size_t i = 0; i < nu;) {  // one copy per run of consecutive expert ids
             size_t j = i + 1;
-            while (j < u.size() && u[j] == u[j - 1] + 1) ++j;
+            while (j < nu && u[j] == u[j - 1] + 1) ++j;
             d.stage_copy[sl] = d.qc->memcpy(d.slab[sl] + i * slot, store.expert(b->moe_ordinal, u[i]), (j - i) * slot);
             i = j;
         }
         ++d.stage_issued;
     }
+}
+
+// SSD mode: reads the uncached experts used by rows [0, rows) into the VRAM slab and points the
+// block's staging table at them. Takes as many rows as fit the slab (`taken`).
+void Engine::ssd_stage(Block& b, Dev& d, const int32_t* ids, int rows, int& taken) {
+    const uint64_t slot = store_->slot_bytes();
+    const int K = cfg_.experts_per_tok;
+    std::vector<char> seen(512, 0);
+    std::vector<int> need;
+    taken = 0;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int> add;
+        for (int e = 0; e < K; ++e) {
+            const int x = ids[size_t(r) * 16 + size_t(e)];
+            if (!seen[size_t(x)] && b.slot_of[size_t(x)] < 0) add.push_back(x);
+        }
+        if (int(need.size() + add.size()) > d.slab_slots) break;
+        for (int x : add) seen[size_t(x)] = 1, need.push_back(x);
+        ++taken;
+    }
+    std::sort(need.begin(), need.end());  // disk order
+    d.q->wait();                          // the slab, its table and tbl_host are free again
+    if (d.dyn_pending) d.dyn_copies.wait();  // experts on their way into the VRAM cache
+    const uint8_t** t = b.tbl_host + 512;
+    for (int e = 0; e < 512; ++e) t[e] = b.slot_of[size_t(e)] >= 0 ? b.cache_vram + size_t(b.slot_of[size_t(e)]) * slot : nullptr;
+    constexpr size_t G = 16;  // experts per read; the copies of one group overlap the next group's read
+    const uint8_t* p[2][G];
+    int id[2][G], cnt[2] = {0, 0};
+    sycl::event done[2];
+    int g = 0;
+    for (size_t i = 0; i < need.size(); i += G, g ^= 1) {
+        if (cnt[g]) {
+            done[g].wait();
+            ssd_->release(id[g], cnt[g]);
+        }
+        cnt[g] = int(std::min(G, need.size() - i));
+        for (int j = 0; j < cnt[g]; ++j) id[g][j] = ssd_->id(b.moe_ordinal, need[i + size_t(j)]);
+        ssd_->acquire(id[g], cnt[g], p[g], true);
+        for (int j = 0; j < cnt[g]; ++j) {
+            uint8_t* dst = d.slab[0] + (i + size_t(j)) * slot;
+            t[need[i + size_t(j)]] = dst;
+            done[g] = d.q->memcpy(dst, p[g][j], slot);
+        }
+    }
+    for (int k2 = 0; k2 < 2; ++k2)
+        if (cnt[k2]) {
+            done[k2].wait();
+            ssd_->release(id[k2], cnt[k2]);
+        }
+    d.q->memcpy(b.stage_table[0], t, 512 * sizeof(void*)).wait();
 }
 
 // Routed experts for M rows (router outputs in pGz/pIds/pGw) -> pU2 (latent up projection).
@@ -1875,6 +2000,7 @@ void Engine::moe_chunk(Block& b, Dev& d, int M, EvList* evs) {
                 tbl = b.stage_table[sl];
                 q.ext_oneapi_submit_barrier({d.stage_copy[sl]});
             }
+            if (ssd_) tbl = b.stage_table[0];
             P("pf moe up", k::moe_up_mxfp4(q, tbl, ms, cfg_.act_clamp));
             P("pf moe down", k::moe_down_mxfp4(q, tbl, ms));
             if (staged) {
@@ -1888,7 +2014,15 @@ void Engine::moe_chunk(Block& b, Dev& d, int M, EvList* evs) {
         pertoken(0, md);
         const int n = M - md;
         if (n > 0) {
-            if (pf_pertoken_experts_ || n <= 8) pertoken(md, M);
+            if (ssd_ && !b.uncached.empty()) {
+                // The host has to know the picks to read them: one round trip per layer, far below the read time.
+                std::vector<int32_t> ids(size_t(n) * 16);
+                q.memcpy(ids.data(), d.pIds + size_t(md) * 16, ids.size() * 4).wait();
+                for (int r = 0, k2 = 0; r < n; r += k2) {
+                    ssd_stage(b, d, ids.data() + size_t(r) * 16, n - r, k2);
+                    grouped(md + r, k2);
+                }
+            } else if (pf_pertoken_experts_ || n <= 8) pertoken(md, M);
             else grouped(md, n);
         }
     }
@@ -2946,7 +3080,7 @@ void Engine::print_profile() const {
 
 // ---- vision tower (Pixtral-style ViT + patch merger + adapter), W8 on GPU0 ----------------------
 // CPU cold-expert worker: for each token (seq), walk the MoE layers in execution order, wait for
-// the router's ready flag, compute the tagged (uncached) experts with AVX-512 from pinned host
+// the router's ready flag, compute the tagged (uncached) experts with AVX-512/AVX2 from pinned host
 // memory while the GPU runs the mixer/shared/cached experts, then publish y and the done flag.
 void Engine::cpu_miss_worker() {
     const uint8_t* ptrs[16];
@@ -2966,11 +3100,12 @@ void Engine::cpu_miss_worker() {
         long nexp = 0;
         for (int o = 0; o < n_moe_; ++o) {
             std::atomic_ref<int32_t> rdy(miss_ready_[size_t(o) * 16]);
+            const auto tl = std::chrono::steady_clock::now();
             if (alive) {
                 long spins = 0;
                 while (rdy.load(std::memory_order_acquire) != want) {
                     _mm_pause();
-                    if ((++spins & 4095) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(3)) {
+                    if ((++spins & 4095) == 0 && std::chrono::steady_clock::now() - tl > std::chrono::seconds(ssd_ ? 60 : 3)) {
                         alive = false;  // GPU stalled or errored: release the remaining layers
                         break;
                     }
@@ -2986,7 +3121,13 @@ void Engine::cpu_miss_worker() {
                         ++n;
                     }
                 }
+                int ids[16];
+                if (n && ssd_) {
+                    for (int e = 0; e < n; ++e) ids[e] = ssd_->id_of(ptrs[e]);
+                    ssd_->acquire(ids, n, ptrs);
+                }
                 if (n) cpu::experts_forward(*miss_pool_, ptrs, g, n, miss_z_ + size_t(o) * 768, miss_y_ + size_t(o) * 768, miss_scratch_.data());
+                if (n && ssd_) ssd_->release(ids, n);
                 nexp += n;
             }
             std::atomic_ref<int32_t>(miss_done_[size_t(o) * 16]).store(want, std::memory_order_release);
@@ -3031,12 +3172,13 @@ void Engine::batch_miss_worker(int mb) {
         long nexp = 0;
         for (int o = 0; o < n_moe_; ++o) {
             const size_t base = size_t(o) * R;
+            const auto tl = std::chrono::steady_clock::now();
             for (int r = 0; r < rows && alive; ++r) {
                 std::atomic_ref<int32_t> rdy(bm.ready[(base + r) * 16]);
                 long spins = 0;
                 while (rdy.load(std::memory_order_acquire) != want) {
                     _mm_pause();
-                    if ((++spins & 4095) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(3)) {
+                    if ((++spins & 4095) == 0 && std::chrono::steady_clock::now() - tl > std::chrono::seconds(ssd_ ? 60 : 3)) {
                         alive = false;
                         std::fprintf(stderr, "[miss] batch worker %d: layer %d row %d of %d not ready (job %d, flag %d)\n", mb, o, r, rows, want,
                                      rdy.load());
@@ -3066,8 +3208,14 @@ void Engine::batch_miss_worker(int mb) {
                         pg.push_back(pairs[i].g);
                     }
                     off.push_back(int(pairs.size()));
+                    std::vector<int> ids;
+                    if (ssd_) {
+                        for (const uint8_t* p : us) ids.push_back(ssd_->id_of(p));
+                        ssd_->acquire(ids.data(), int(ids.size()), us.data());
+                    }
                     cpu::experts_forward_rows(*bm.pool, us.data(), int(us.size()), off.data(), prow.data(), pg.data(), bm.z + base * 768, 768,
                                               rows, bm.y + base * 768, 768, bm.scratch);
+                    if (ssd_) ssd_->release(ids.data(), int(ids.size()));
                     nexp += long(us.size());
                 }
             }
@@ -3090,7 +3238,15 @@ std::string Engine::cpu_miss_report() const {
     char buf[200];
     std::snprintf(buf, sizeof buf, "[cpu-miss] %ld tokens: %.1f CPU experts/token, worker span %.2f ms/token, %ld GPU wait timeouts",
                   miss_tokens_, double(miss_experts_) / double(miss_tokens_), miss_cpu_ms_ / double(miss_tokens_), miss_timeouts_);
-    return buf;
+    std::string r = buf;
+    if (ssd_) {
+        const auto st = ssd_->stats();
+        std::snprintf(buf, sizeof buf, "\n[ssd] decode: %.1f%% of CPU experts from RAM, %.2f SSD reads/token; prefill: %lu from RAM, %lu from SSD; %.0f ms reading",
+                      100.0 * double(st.hits) / double(std::max<uint64_t>(1, st.hits + st.misses)), double(st.misses) / double(miss_tokens_),
+                      (unsigned long)st.pf_hits, (unsigned long)st.pf_misses, st.read_ms);
+        r += buf;
+    }
+    return r;
 }
 
 struct Engine::Vision {

@@ -69,6 +69,37 @@ link is (Gen5).
 At low coverage, decode is bound by host DRAM (uncached experts are computed on the CPU) and
 prefill by PCIe (every chunk restages the uncached experts: ~45 GB per 1K-token chunk at 16 GB).
 
+## CPU expert kernels: AVX-512 and AVX2
+
+`nemo_cpubench`, 10 experts per layer, both on the Ryzen 9 9900X (AVX2-only CPUs will differ):
+
+| Threads | 1 | 2 | 4 | 6 | 8 | 12 |
+|---|---|---|---|---|---|---|
+| AVX-512 | 16 | 28 | 43 | 41 | 42 | 43 GB/s |
+| AVX2 | 10 | 19 | 33 | 41 | 42 | 43 GB/s |
+
+One B70 limited to 12 GB of VRAM (1% of experts cached), single session: AVX-512 46 tok/s, AVX2 45 tok/s,
+no CPU path (GPU reads over PCIe) 15 tok/s.
+
+## Experts on the SSD
+
+Expert reads with `O_DIRECT` (`nemo_ssdbench`, 16 threads):
+
+| Drive | 1 expert | 10 random experts | 64 consecutive |
+|---|---|---|---|
+| Crucial T500 2 TB, PCIe 4.0 (1 MiB requests) | 4.4 GB/s | 6.0 GB/s | 6.6 GB/s |
+| XPG Mars 980 Blade 2 TB, PCIe 5.0 (512 KiB requests) | 8.1 GB/s | 12.9 GB/s | 14.3 GB/s |
+
+`nemo_run --vram-gb 10 --ssd-ram-gb 10` on one B70, text only, single session:
+
+| Drive | Decode, short prompt | Prefill, 4.6K-token prompt | Decode after it |
+|---|---|---|---|
+| PCIe 4.0 | 17 tok/s | 251 tok/s | 13 tok/s |
+| PCIe 5.0 | 22 tok/s | 387 tok/s | 19 tok/s |
+
+`nemo_serve` with `--vram-gb 10.7`, `--vision-w8` and a 10 GB RAM cache on the PCIe 5.0 drive: 8 concurrent
+requests at 24 tok/s aggregate, 13 GB of host RAM in total.
+
 ## Quality
 
 Teacher-forced comparisons over 64–200 generated tokens:
@@ -94,6 +125,8 @@ scripts/dev.sh bash -c './build/nemo_run --model $NEMO_MODEL --gpus 2 --sessions
 # scheduler load test: 8 subagents, then a long prompt arrives
 scripts/dev.sh bash -c './build/nemo_loadtest --model $NEMO_MODEL --gpus 1 --main-file tests/prompts/long.txt \
     --subagents 8 --sub-gen 300 --main-gen 100 --stagger-ms 50 --main-last'
+# experts on the SSD, 10 GB card, 10 GB RAM cache
+scripts/dev.sh bash -c './build/nemo_run --model $NEMO_MODEL --gpus 1 --vram-gb 10 --ssd-ram-gb 10 --n 300 --prompt "Explain DPAS."'
 # simulate a 16 GB card on a bigger one
 scripts/dev.sh bash -c './build/nemo_loadtest --model $NEMO_MODEL --gpus 1 --vram-gb 16 --main-file tests/prompts/short.txt --subagents 0'
 # server benchmarks (server running on 127.0.0.1:8000)

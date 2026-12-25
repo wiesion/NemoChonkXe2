@@ -10,7 +10,7 @@
 //
 // nemo_serve --model DIR [--host 127.0.0.1] [--port 8000] [--gpus N (default: all, up to 4)] [--sessions 16]
 //            [--ctx 131072] [--kv-gb (default: 1/8 of all VRAM)] [--vram-gb N] [--mtp D | --no-mtp] [--no-vision] [--served-name NAME]
-//            [--no-prefix-cache] [--prefix-cache-gb 4] [--max-prefills 8] [--prefill-budget N] [--swap-gb 8] [--static-cache] [--full-vram] [--threads N]
+//            [--no-prefix-cache] [--prefix-cache-gb 4] [--max-prefills 8] [--prefill-budget N] [--swap-gb 8] [--static-cache] [--full-vram] [--ssd-ram-gb G] [--vision-w8] [--threads N]
 // Prefix cache: finished sessions stay resident (exact state at the end of their history), and a
 // shared tree of KV pages + GDP checkpoints (pinned host memory, --prefix-cache-gb) lets any request
 // fork from a cached prefix: the previous turn of an agent, or the system prompt + tools its
@@ -369,6 +369,8 @@ int main(int argc, char** argv) {
             else if (a == "--expert-profile") opt.expert_profile = next();
             else if (a == "--swap-gb") so.swap_gb = std::stod(next());
             else if (a == "--full-vram") opt.full_vram = true;
+            else if (a == "--vision-w8") opt.vision_w8 = true;
+            else if (a == "--ssd-ram-gb") opt.ssd_ram_gb = std::stod(next());
             else if (a == "--static-cache") opt.static_cache = true;
             else throw std::runtime_error("unknown option " + a);
         }
@@ -391,6 +393,7 @@ int main(int argc, char** argv) {
             }
             opt.kv_gb = std::clamp(vram / 8.0 / 1e9, 1.0, 16.0);
         }
+        if (opt.ssd_ram_gb > 0) opt.mtp = 0, so.mtp = false;
         if (opt.mtp < 0) {  // measured: +35% single-session decode at ~92-100% coverage, nothing at 1x B70 (34%)
             double vram = 0;
             for (auto& d : gpus) {

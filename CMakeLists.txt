@@ -38,7 +38,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nemo_core PUBLIC Threads::Threads)
 
 # SYCL device layer.
-add_library(nemo_device STATIC src/device/devices.cpp src/runtime/expert_store.cpp)
+add_library(nemo_device STATIC src/device/devices.cpp src/runtime/expert_store.cpp src/runtime/ssd_tier.cpp)
 target_include_directories(nemo_device PUBLIC src)
 target_link_libraries(nemo_device PUBLIC nemo_core)
 target_compile_options(nemo_device PRIVATE ${NEMO_SYCL_FLAGS})
@@ -75,6 +75,8 @@ target_link_libraries(nemo_serve PRIVATE nemo_engine)
 
 add_executable(nemo_cpubench tools/nemo_cpubench.cpp)
 target_link_libraries(nemo_cpubench PRIVATE nemo_core)
+add_executable(nemo_ssdbench tools/nemo_ssdbench.cpp)
+target_link_libraries(nemo_ssdbench PRIVATE nemo_core)
 
 add_executable(nemo_chatrender tools/nemo_chatrender.cpp)
 target_link_libraries(nemo_chatrender PRIVATE nemo_core)
